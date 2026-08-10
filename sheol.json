@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "shared-deps",
+  "description": "Shares one copy of a dependency across sheol projects, forks only when versions conflict",
+  "input": "a sheol project path as the first argument to link, status, unlink; nothing to init",
+  "output": "a one-line report of what was shared, forked, or freed; --json for the same as json",
+  "kind": "module",
+  "tags": ["deps", "cache", "disk", "sheol"],
+  "license": "MIT",
+  "requires": ["rust>=1.82"],
+  "entry": { "cli": "shared-deps <command> [project]" },
+  "cost": { "model": "free", "detail": "local filesystem only, no network" }
+}

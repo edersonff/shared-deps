@@ -1,22 +1,15 @@
 use std::process::ExitCode;
 
 use crate::cache::{home_dir, Cache};
-use crate::fail;
 use crate::link::human_bytes;
+use crate::link::fail_load;
 use crate::out::Json;
 
 pub fn run(json: Json) -> ExitCode {
     let dir = home_dir();
     let cache = match Cache::load(&dir) {
         Ok(c) => c,
-        Err(_) => {
-            return fail(
-                json,
-                "shared cache is not initialized",
-                "no cache.json found",
-                "run shared-deps init first",
-            );
-        }
+        Err(e) => return fail_load(json, &e),
     };
     if cache.projects.is_empty() {
         let summary = "no projects linked yet";

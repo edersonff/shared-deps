@@ -22,17 +22,20 @@ const BINARIES: &[(&str, &str, &[&str])] = &[
     ("go", "go", &["version"]),
 ];
 
+fn canonical_name(name: &str) -> String {
+    match name {
+        "python3" => "python".to_string(),
+        "rustc" => "rust".to_string(),
+        _ => name.to_string(),
+    }
+}
+
 pub fn run(project: &str, json: Json) -> ExitCode {
     let dir = home_dir();
     let mut cache = match Cache::load(&dir) {
         Ok(c) => c,
         Err(e) => {
-            return fail(
-                json,
-                "shared cache is not initialized",
-                &format!("{e:?}"),
-                "run shared-deps init first",
-            );
+            return fail_load(json, &e);
         }
     };
     let project_path = match resolve_project(project) {
@@ -109,6 +112,15 @@ pub fn run(project: &str, json: Json) -> ExitCode {
                     shared_keys.push(key);
                 }
             }
+            Decision::StaleShared { key, reason } => {
+                cache.shared.remove(&key);
+                forks.push(ForkRecord {
+                    name: c.name.clone(),
+                    shared_version: "stale".to_string(),
+                    needed: needed_text(&c.raw),
+                    reason,
+                });
+            }
             Decision::Fork(record) => forks.push(record),
         }
     }
@@ -164,6 +176,7 @@ pub fn run(project: &str, json: Json) -> ExitCode {
         )
     };
     let payload = serde_json::json!({
+        "cache": dir.display().to_string(),
         "project": key,
         "shared_count": shared_keys.len(),
         "forked_count": forks.len(),
@@ -183,14 +196,7 @@ pub fn run_unlink(project: &str, json: Json) -> ExitCode {
     let dir = home_dir();
     let mut cache = match Cache::load(&dir) {
         Ok(c) => c,
-        Err(e) => {
-            return fail(
-                json,
-                "shared cache is not initialized",
-                &format!("{e:?}"),
-                "run shared-deps init first",
-            );
-        }
+        Err(e) => return fail_load(json, &e),
     };
     let project_path = match resolve_project(project) {
         Ok(p) => p,
@@ -208,6 +214,7 @@ pub fn run_unlink(project: &str, json: Json) -> ExitCode {
             "pass a project you have linked with \"shared-deps link\"",
         );
     }
+    garbage_collect_orphans(&mut cache);
     if let Err(e) = cache.save(&dir) {
         return fail(json, "cannot write shared cache", &format!("{e:?}"), "check the cache dir is writable");
     }
@@ -230,16 +237,58 @@ pub fn run_unlink(project: &str, json: Json) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+pub fn fail_load(json: Json, e: &crate::cache::LoadError) -> ExitCode {
+    use crate::cache::LoadError;
+    match e {
+        LoadError::NotInitialized { dir } => fail(
+            json,
+            "shared cache is not initialized",
+            &format!("no cache at {dir}"),
+            "run shared-deps init first",
+        ),
+        LoadError::Read { path, reason } => fail(
+            json,
+            &format!("cache file at {path} cannot be read"),
+            reason,
+            "fix the file permissions, or run \"shared-deps init --force\" to reset",
+        ),
+        LoadError::Parse { reason } => fail(
+            json,
+            "shared cache is corrupt",
+            reason,
+            "run \"shared-deps init --force\" to reset, or fix cache.json by hand",
+        ),
+        LoadError::VersionMismatch { found, expected } => fail(
+            json,
+            "shared cache was written by a newer shared-deps",
+            &format!("cache version {found}, this binary understands version {expected}"),
+            "upgrade shared-deps, or run \"shared-deps init --force\" to start over",
+        ),
+    }
+}
+
 enum Decision {
     ShareWith(String),
     Register { key: String, entry: SharedEntry },
     Fork(ForkRecord),
+    StaleShared { key: String, reason: String },
 }
 
 fn decide(c: &Constraint, cache: &Cache) -> Decision {
-    if let Some(key) = find_compatible_shared(c, cache) {
+    let canon = canonical_name(&c.name);
+    let c_canon = Constraint {
+        name: canon.clone(),
+        op: c.op,
+        version: c.version.clone(),
+        raw: c.raw.clone(),
+    };
+    if let Some(key) = find_compatible_shared(&c_canon, cache) {
         let entry = cache.shared.get(&key).cloned().unwrap();
-        if !c.satisfies(&Version {
+        if !std::path::Path::new(&entry.path).exists() {
+            let reason = format!("shared entry {} points at {} which no longer exists — forking", key, entry.path);
+            return Decision::StaleShared { key, reason };
+        }
+        if !c_canon.satisfies(&Version {
             parts: Version::parse(&entry.version).map(|v| v.parts).unwrap_or_default(),
         }) {
             return Decision::Fork(ForkRecord {
@@ -256,7 +305,7 @@ fn decide(c: &Constraint, cache: &Cache) -> Decision {
             let v = Version {
                 parts: Version::parse(version).map(|v| v.parts).unwrap_or_default(),
             };
-            if !c.satisfies(&v) {
+            if !c_canon.satisfies(&v) {
                 return Decision::Fork(ForkRecord {
                     name: c.name.clone(),
                     shared_version: version.clone(),
@@ -267,7 +316,7 @@ fn decide(c: &Constraint, cache: &Cache) -> Decision {
                     ),
                 });
             }
-            let key = format!("{}@{}", c.name, version);
+            let key = format!("{}@{}", canon, version);
             return Decision::Register {
                 key,
                 entry: SharedEntry {
@@ -283,6 +332,17 @@ fn decide(c: &Constraint, cache: &Cache) -> Decision {
             needed: needed_text(&c.raw),
             reason: format!(
                 "{} is installed but version probe returned nothing — fork by default",
+                c.name
+            ),
+        });
+    }
+    if BINARIES.iter().any(|(n, _, _)| *n == c.name) {
+        return Decision::Fork(ForkRecord {
+            name: c.name.clone(),
+            shared_version: "missing".to_string(),
+            needed: needed_text(&c.raw),
+            reason: format!(
+                "{} is a known binary but is not installed or could not be probed (is \"which\" on PATH?) — fork by default",
                 c.name
             ),
         });
@@ -355,16 +415,17 @@ fn first_version(text: &str) -> Option<String> {
 }
 
 fn find_compatible_shared(c: &Constraint, cache: &Cache) -> Option<String> {
+    let canon = canonical_name(&c.name);
     for (key, entry) in &cache.shared {
         let key_name = key.split('@').next().unwrap_or(key);
-        if key_name != c.name {
+        if key_name != canon {
             continue;
         }
         let other = Constraint {
-            name: c.name.clone(),
+            name: canon.clone(),
             op: Some(crate::version::Op::Eq),
             version: Some(Version::parse(&entry.version).map(|v| v.parts).unwrap_or_default()),
-            raw: format!("{}=={}", c.name, entry.version),
+            raw: format!("{}=={}", canon, entry.version),
         };
         if c.intersects(&other) {
             return Some(key.clone());
@@ -411,7 +472,7 @@ fn resolve_project(p: &str) -> Result<PathBuf, String> {
     if !absolute.is_dir() {
         return Err(format!("not a folder: {}", absolute.display()));
     }
-    Ok(absolute)
+    absolute.canonicalize().map_err(|e| e.to_string())
 }
 
 fn expand_tilde(p: &str) -> PathBuf {

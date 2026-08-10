@@ -73,6 +73,24 @@ impl Constraint {
                         reason: format!("missing name before {op}"),
                     });
                 }
+                if name.contains(|c: char| matches!(c, '>' | '<' | '=' | '~' | '^')) {
+                    return Err(ParseError {
+                        input: raw.to_string(),
+                        reason: format!("name \"{name}\" contains an operator character — multi-op ranges like \"a>=1,<2\" are not supported in v1"),
+                    });
+                }
+                if ver_str.contains(|c: char| matches!(c, '>' | '<' | '=' | '~' | '^' | ',')) {
+                    return Err(ParseError {
+                        input: raw.to_string(),
+                        reason: format!("version \"{ver_str}\" has a second operator or comma — multi-op ranges like \"a>=1,<2\" are not supported in v1"),
+                    });
+                }
+                if ver_str.contains(|c: char| matches!(c, '-' | '+')) {
+                    return Err(ParseError {
+                        input: raw.to_string(),
+                        reason: format!("version \"{ver_str}\" has a pre-release or build tag (-alpha, +build) — not supported in v1, use plain digits and dots"),
+                    });
+                }
                 let version = parse_version(ver_str).ok_or_else(|| ParseError {
                     input: raw.to_string(),
                     reason: format!(
@@ -109,9 +127,7 @@ impl Constraint {
             Op::Ne => installed.cmp_parts(need) != Ordering::Equal,
             Op::Lt => installed.cmp_parts(need) == Ordering::Less,
             Op::Gt => installed.cmp_parts(need) == Ordering::Greater,
-            Op::Compatible => {
-                installed.major() == need[0] && installed.cmp_parts(need) != Ordering::Less
-            }
+            Op::Compatible => compatible_satisfies(need, installed),
             Op::Caret => {
                 if installed.cmp_parts(need) == Ordering::Less {
                     return false;
@@ -130,8 +146,75 @@ impl Constraint {
         }
         let a = bound(self.op.unwrap(), self.version.as_deref().unwrap_or(&[]));
         let b = bound(other.op.unwrap(), other.version.as_deref().unwrap_or(&[]));
-        bounds_overlap(&a, &b)
+        if !bounds_overlap(&a, &b) {
+            return false;
+        }
+        if !a.excluded.is_empty() || !b.excluded.is_empty() {
+            let merged_lo = merge_lower(a.lo.as_ref(), b.lo.as_ref());
+            let merged_hi = merge_upper(a.hi.as_ref(), b.hi.as_ref());
+            for ex in a.excluded.iter().chain(b.excluded.iter()) {
+                if in_range(ex, merged_lo.as_ref(), merged_hi.as_ref()) {
+                    return false;
+                }
+            }
+        }
+        true
     }
+}
+
+fn compatible_satisfies(need: &[u64], installed: &Version) -> bool {
+    if installed.cmp_parts(need) == Ordering::Less {
+        return false;
+    }
+    if need.len() < 2 {
+        return installed.major() == need[0];
+    }
+    let upper = compatible_upper(need);
+    installed.cmp_parts(&upper) == Ordering::Less
+}
+
+fn compatible_upper(need: &[u64]) -> Vec<u64> {
+    let mut hi = need.to_vec();
+    if hi.len() >= 2 {
+        let idx = hi.len() - 2;
+        hi[idx] += 1;
+        let last = hi.len() - 1;
+        hi[last] = 0;
+    } else if hi.len() == 1 {
+        hi[0] += 1;
+    }
+    hi
+}
+
+fn in_range(ver: &[u64], lo: Option<&(Vec<u64>, bool)>, hi: Option<&(Vec<u64>, bool)>) -> bool {
+    if let Some((lv, li)) = lo {
+        match cmp_versions(ver, lv) {
+            Ordering::Less => return false,
+            Ordering::Equal if !li => return false,
+            _ => {}
+        }
+    }
+    if let Some((hv, hi)) = hi {
+        match cmp_versions(ver, hv) {
+            Ordering::Greater => return false,
+            Ordering::Equal if !hi => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn cmp_versions(a: &[u64], b: &[u64]) -> Ordering {
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        match av.cmp(&bv) {
+            Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    Ordering::Equal
 }
 
 #[derive(Debug, Clone)]
@@ -512,5 +595,63 @@ mod tests {
         let a = cons("dep^1.2");
         let b = cons("dep^2.0");
         assert!(!a.intersects(&b));
+    }
+
+    #[test]
+    fn compatible_satisfies_three_segment() {
+        let c = cons("dep~=3.11.4");
+        assert!(c.satisfies(&ver("3.11.5")));
+        assert!(c.satisfies(&ver("3.11.99")));
+        assert!(!c.satisfies(&ver("3.12.0")), "~=3.11.4 should reject 3.12.0");
+        assert!(!c.satisfies(&ver("3.11.3")), "~=3.11.4 should reject 3.11.3");
+    }
+
+    #[test]
+    fn compatible_satisfies_two_segment() {
+        let c = cons("dep~=3.11");
+        assert!(c.satisfies(&ver("3.11.0")));
+        assert!(c.satisfies(&ver("3.11.99")));
+        assert!(c.satisfies(&ver("3.12.0")));
+        assert!(!c.satisfies(&ver("3.10.0")));
+        assert!(!c.satisfies(&ver("4.0.0")));
+    }
+
+    #[test]
+    fn ne_intersects_eq_same_version_returns_false() {
+        let a = cons("python!=3.11");
+        let b = cons("python==3.11");
+        assert!(!a.intersects(&b), "!=3.11 and ==3.11 are mutually exclusive");
+    }
+
+    #[test]
+    fn ne_intersects_ge_different_version_returns_true() {
+        let a = cons("python!=3.11");
+        let b = cons("python>=3.12");
+        assert!(a.intersects(&b));
+    }
+
+    #[test]
+    fn ne_satisfies_correctly() {
+        let c = cons("python!=3.11");
+        assert!(!c.satisfies(&ver("3.11.0")));
+        assert!(c.satisfies(&ver("3.12.0")));
+    }
+
+    #[test]
+    fn rejects_multi_op_range() {
+        let e = Constraint::parse("python>=3.9,<3.13").unwrap_err();
+        assert!(e.reason.contains("second operator") || e.reason.contains("comma"));
+    }
+
+    #[test]
+    fn rejects_prerelease_tag() {
+        let e = Constraint::parse("python>=1.0-alpha").unwrap_err();
+        assert!(e.reason.contains("pre-release") || e.reason.contains("-"));
+    }
+
+    #[test]
+    fn rejects_build_metadata() {
+        let e = Constraint::parse("python==1.0+build").unwrap_err();
+        assert!(e.reason.contains("build") || e.reason.contains("+"));
     }
 }

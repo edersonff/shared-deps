@@ -349,6 +349,106 @@ fn version_prints_pkg_version() {
 }
 
 #[test]
+fn python_and_python3_share_one_entry() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    let p1 = s.project("p1", &["python>=3.0"]);
+    let p2 = s.project("p2", &["python3>=3.0"]);
+    s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    s.cmd(&["link", p2.to_str().unwrap()]).output().unwrap();
+    let cache_text = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    let cache: serde_json::Value = serde_json::from_str(&cache_text).unwrap();
+    let python_keys: Vec<&str> = cache["shared"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| k.starts_with("python"))
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(
+        python_keys.len(),
+        1,
+        "python and python3 should map to one canonical entry, got: {python_keys:?}"
+    );
+}
+
+#[test]
+fn link_canonicalizes_relative_and_absolute_to_same_entry() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    let p1 = s.project("p1", &["python>=3.0"]);
+    let cwd = std::env::current_dir().unwrap();
+    s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    let rel = p1.strip_prefix(&cwd).unwrap_or(p1.as_path());
+    if rel.is_relative() {
+        let out = s.cmd(&["link", rel.to_str().unwrap()]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(stdout.contains("shared"), "rel-link: {stdout}");
+    }
+    let cache_text = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    let cache: serde_json::Value = serde_json::from_str(&cache_text).unwrap();
+    let project_entries = cache["projects"].as_object().unwrap().len();
+    assert_eq!(project_entries, 1, "same project linked via two paths should be one entry");
+}
+
+#[test]
+fn link_with_corrupt_cache_says_corrupt_not_init_first() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    fs::write(s.home.join("cache.json"), "{ not valid json").unwrap();
+    let p1 = s.project("p1", &["python>=3.0"]);
+    let out = s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(stderr.contains("corrupt"), "got: {stderr}");
+    assert!(stderr.contains("init --force"));
+}
+
+#[test]
+fn init_on_corrupt_cache_does_not_silently_wipe() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    fs::write(s.home.join("cache.json"), "{ not valid json").unwrap();
+    let out = s.cmd(&["init"]).output().unwrap();
+    assert!(!out.status.success(), "init should refuse to wipe corrupt cache");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(stderr.contains("corrupt") || stderr.contains("reset"));
+    let body = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    assert!(body.contains("not valid json"), "cache should not have been wiped");
+}
+
+#[test]
+fn unlink_garbage_collects_orphan_shared_entries() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    let p1 = s.project("p1", &["python>=3.0", "ffmpeg>=4.0"]);
+    s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    let cache_before = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    let parsed_before: serde_json::Value = serde_json::from_str(&cache_before).unwrap();
+    let has_ffmpeg_before = parsed_before["shared"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("ffmpeg@"));
+    if !has_ffmpeg_before {
+        eprintln!("skipping: ffmpeg not installed on this host");
+        return;
+    }
+    s.cmd(&["unlink", p1.to_str().unwrap()]).output().unwrap();
+    let cache_after = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    let parsed_after: serde_json::Value = serde_json::from_str(&cache_after).unwrap();
+    let has_ffmpeg_after = parsed_after["shared"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("ffmpeg@"));
+    assert!(
+        !has_ffmpeg_after,
+        "unlink should GC orphan shared entries: {cache_after}"
+    );
+}
+
+#[test]
 fn init_is_idempotent_does_not_destroy_cache() {
     let s = Sandbox::new();
     s.cmd(&["init"]).output().unwrap();

@@ -17,7 +17,30 @@ pub fn run(json: Json, force: bool) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Err(LoadError::NotInitialized { .. }) => {}
-            Err(_) => {}
+            Err(LoadError::Read { path, reason }) => {
+                return fail(
+                    json,
+                    &format!("cache file at {path} cannot be read"),
+                    &reason,
+                    "fix the file permissions, or run \"shared-deps init --force\" to reset (this destroys the existing cache)",
+                );
+            }
+            Err(LoadError::Parse { reason }) => {
+                return fail(
+                    json,
+                    "shared cache is corrupt",
+                    &reason,
+                    "run \"shared-deps init --force\" to reset, or fix cache.json by hand",
+                );
+            }
+            Err(LoadError::VersionMismatch { found, expected }) => {
+                return fail(
+                    json,
+                    "shared cache was written by a newer shared-deps",
+                    &format!("cache version {found}, this binary understands version {expected}"),
+                    "upgrade shared-deps, or run \"shared-deps init --force\" to start over (destroys existing cache)",
+                );
+            }
         }
     }
     let cache = Cache::new();

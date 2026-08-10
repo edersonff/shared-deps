@@ -347,3 +347,104 @@ fn version_prints_pkg_version() {
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(stdout.contains("shared-deps"));
 }
+
+#[test]
+fn init_is_idempotent_does_not_destroy_cache() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    let p1 = s.project("p1", &["python>=3.0"]);
+    s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    let out = s.cmd(&["init"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("already"), "got: {stdout}");
+    let status = s.cmd(&["status"]).output().unwrap();
+    let status_out = String::from_utf8_lossy(&status.stdout).to_string();
+    assert!(
+        !status_out.contains("no projects"),
+        "init destroyed the cache: {status_out}"
+    );
+}
+
+#[test]
+fn init_force_resets_cache() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    let p1 = s.project("p1", &["python>=3.0"]);
+    s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    let out = s.cmd(&["init", "--force"]).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("reset"));
+    let status = s.cmd(&["status"]).output().unwrap();
+    let status_out = String::from_utf8_lossy(&status.stdout).to_string();
+    assert!(status_out.contains("no projects"));
+}
+
+#[test]
+fn relink_garbage_collects_orphan_shared_entries() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    let p1 = s.project("p1", &["python>=3.0", "ffmpeg>=4.0"]);
+    s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    let cache_before = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    let parsed_before: serde_json::Value = serde_json::from_str(&cache_before).unwrap();
+    let has_ffmpeg_before = parsed_before["shared"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("ffmpeg@"));
+    assert!(has_ffmpeg_before, "ffmpeg should be registered after first link");
+    let p1_only_python = s.projects.join("p1");
+    fs::write(
+        p1_only_python.join("sheol.json"),
+        serde_json::json!({
+            "schema": 1, "name": "p1", "description": "x", "input": "x",
+            "output": "y", "kind": "module", "tags": ["t"], "license": "MIT",
+            "requires": ["python>=3.0"], "cost": { "model": "free" }
+        }).to_string(),
+    ).unwrap();
+    s.cmd(&["link", p1_only_python.to_str().unwrap()]).output().unwrap();
+    let cache_after = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    let parsed_after: serde_json::Value = serde_json::from_str(&cache_after).unwrap();
+    let has_ffmpeg_after = parsed_after["shared"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|k| k.starts_with("ffmpeg@"));
+    assert!(
+        !has_ffmpeg_after,
+        "ffmpeg was not garbage-collected after re-link: {cache_after}"
+    );
+}
+
+#[test]
+fn dedup_math_counts_shared_entries_not_per_project_sum() {
+    let s = Sandbox::new();
+    s.cmd(&["init"]).output().unwrap();
+    let p1 = s.project("p1", &["python>=3.0"]);
+    let p2 = s.project("p2", &["python>=3.0"]);
+    s.cmd(&["link", p1.to_str().unwrap()]).output().unwrap();
+    let one = s.cmd(&["status", "--json"]).output().unwrap();
+    let one_v: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&one.stdout).trim()).unwrap();
+    assert_eq!(one_v["bytes_saved"].as_u64(), Some(0), "one project saves nothing");
+    s.cmd(&["link", p2.to_str().unwrap()]).output().unwrap();
+    let two = s.cmd(&["status", "--json"]).output().unwrap();
+    let two_v: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&two.stdout).trim()).unwrap();
+    let saved = two_v["bytes_saved"].as_u64().unwrap();
+    assert!(saved > 0, "two projects should save something");
+    let cache_text = fs::read_to_string(s.home.join("cache.json")).unwrap();
+    let cache: serde_json::Value = serde_json::from_str(&cache_text).unwrap();
+    let py_size = cache["shared"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.starts_with("python@"))
+        .map(|(_, v)| v["size_bytes"].as_u64().unwrap())
+        .unwrap();
+    assert_eq!(
+        saved, py_size,
+        "two projects sharing one entry should save exactly one entry's worth, got {saved} vs {py_size}"
+    );
+}
